@@ -1,6 +1,6 @@
 # Prism Plugins
 
-Public WASM plugins for [Prism](https://github.com/mpsa18/prism), an
+WASM plugins for [Prism](https://github.com/mpsa18/prism), an
 industrial automation platform.
 
 This repository currently contains:

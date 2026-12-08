@@ -1,0 +1,13 @@
+[package]
+name = "device-plugin-pamas"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+# `rlib` keeps the pure protocol module testable on the host target;
+# the WASM artifact is the `cdylib`.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+device-sdk = { path = "../device-sdk" }

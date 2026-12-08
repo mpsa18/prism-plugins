@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Native protocol tests
+        run: cargo test -p device-plugin-pamas
+      - name: WASM build
+        run: cargo build -p device-plugin-pamas --target wasm32-wasip2 --release

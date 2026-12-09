@@ -8,9 +8,9 @@ This repository currently contains:
 - `device-plugin-pamas` — PAMAS S40 particle counter device driver
   (ABI `prism:device@0.1`).
 
-`device-sdk` and `device-wit` are vendored copies of the Prism device-plugin
-SDK and WIT contract. They keep this repository self-contained: no git
-dependencies, submodules or a private registry are needed to build it.
+The device ABI and Rust SDK come from
+[`prism-sdk`](https://github.com/mpsa18/prism-sdk); this repository no longer
+vendors copies of them.
 
 ## Build
 
@@ -44,9 +44,9 @@ module = "pamas_s40/device_plugin_pamas.wasm"
 
 ## ABI and SDK sync
 
-The plugin implements `prism:device@0.1`. When the ABI or the host imports
-change in the Prism core, update the vendored `crates/device-wit` and
-`crates/device-sdk` copies together with the plugin.
+The plugin implements `prism:device@0.1`. The SDK dependency is pinned to a
+`prism-sdk` tag; when the ABI or the host imports change, update that tag
+together with the plugin.
 
 ## License
 

@@ -1,0 +1,34 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Build plugins
+        run: cargo build --workspace --target wasm32-wasip2 --release
+      - name: Stage prebuilt artifacts
+        run: |
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/*.wasm dist/
+          cd dist
+          sha256sum *.wasm > SHA256SUMS
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Prism plugins $GITHUB_REF_NAME" \
+              --notes "Prebuilt WASM plugins for Prism $GITHUB_REF_NAME."
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

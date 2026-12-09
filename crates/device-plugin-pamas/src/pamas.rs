@@ -1,15 +1,15 @@
-//! Диалог с PAMAS S40 поверх host-импортов (только для сборки под WASM).
+//! Dialogue with the PAMAS S40 over host imports (WASM builds only).
 //!
-//! В теги идёт **среднее арифметическое трёх последних записей выгрузки**
-//! (проходов последней пробы): прибор делает три прохода на пробу и
-//! группирует их заголовком `Block N Number of Measurements 3` (заголовок
-//! используется только для диагностики), плагин усредняет счётчики по
-//! каналам и пересчитывает класс ГОСТ 17216 из усреднённых счётчиков и
-//! объёма пробы ([`crate::protocol`]).
+//! Tags receive the **arithmetic mean of the last three downloaded records**
+//! (runs of the last sample): the device performs three runs per sample and
+//! groups them under `Block N Number of Measurements 3` (the header is used
+//! for diagnostics only); the plugin averages the channel counts and recomputes
+//! the GOST 17216 class from the averaged counts and the sample volume
+//! ([`crate::protocol`]).
 //!
-//! С опцией `clear_after_download` после успешной публикации плагин удаляет
-//! записи из памяти прибора (команда `ME`, вендорская «Delete data in
-//! memory») — память держит только свежую пробу.
+//! With `clear_after_download`, a successful publication also deletes the
+//! records from the device memory (`ME`, the vendor's "Delete data in
+//! memory") — the memory keeps only the fresh sample.
 
 use device_sdk::{
     DevicePlugin, PluginInfo, TagUpdate, log_debug, log_info, log_warn, now_ms, serial_clear_input,
@@ -18,63 +18,65 @@ use device_sdk::{
 
 use crate::protocol::{self, CHANNEL_COUNT, Measurement};
 
-/// Короткие имена каналов (порядок столбцов прибора, >2.00 … >200.00 мкм).
+/// Short channel names (device column order, >2.00 … >200.00 µm).
 const CHANNELS: [&str; CHANNEL_COUNT] = [
     "2um", "3um", "4um", "5um", "6um", "7um", "8um", "10um", "15um", "20um", "25um", "30um",
     "50um", "100um", "150um", "200um",
 ];
 
-/// Тег класса чистоты (поле после `->`) — целое GOST 17216 (int).
+/// Cleanliness class tag (the field after `->`) — GOST 17216 integer (int).
 const CLASS_TAG: &str = "class";
-/// Тег времени измерения — unix-секунды по часам прибора (dword).
+/// Measurement time tag — Unix seconds by the device clock (dword).
 const TIME_TAG: &str = "timestamp";
 
-/// Таймаут одного ответа прибора, мс (2 с по протоколу).
+/// Timeout of one device reply, ms (2 s by protocol).
 const REPLY_TIMEOUT_MS: u32 = 2_000;
-/// Предел всей выгрузки, мс.
+/// Overall download deadline, ms.
 const DOWNLOAD_DEADLINE_MS: u64 = 30_000;
-/// Таймаут ответа на команду удаления записей, мс — как `ReadTimeout` (3000)
-/// в вендорском ПО.
+/// Timeout for the clear-memory command, ms — the same as `ReadTimeout` (3000)
+/// in the vendor software.
 const CLEAR_TIMEOUT_MS: u32 = 3_000;
-/// Максимум строк за одну выгрузку (защита от потока мусора).
+/// Maximum rows per download (guards against a stream of garbage).
 const MAX_ROWS: usize = 4_096;
-/// Сколько тактов подряд прибор может молчать сразу после подключения,
-/// прежде чем линия считается мёртвой и хост переподключит порт. После сна
-/// USB-порт может остаться «открытым», но не отвечать: без этого счётчика
-/// `poll` вечно возвращал бы Ok(empty) и реконнект не запускался бы.
-/// Порог должен перекрывать целое измерение: профиль делает 3 прохода по
-/// ~25 с, и на это время прибор может не отвечать на `MPN`. 60 тактов при
-/// poll_interval_ms = 2000 и таймауте ответа 2 с — около 4 минут.
+/// How many consecutive polls the device may stay silent right after
+/// connection before the line is considered dead and the host reopens the
+/// port. After sleep the USB port may remain "open" but unresponsive: without
+/// this counter `poll` would return Ok(empty) forever and reconnection would
+/// never start. The threshold must cover a whole measurement: the profile
+/// performs 3 runs of ~25 s each, and the device may not answer `MPN` during
+/// that time. 60 polls at poll_interval_ms = 2000 with a 2 s reply timeout —
+/// about 4 minutes.
 const SILENT_POLLS_BEFORE_RECONNECT: u32 = 60;
-/// То же для уже работавшего прибора: молчание после успешных ответов —
-/// признак зависшего USB-канала (порт открыт, данных нет). Порог длиннее:
-/// штатное молчание во время измерения не должно рвать сессию.
-/// 120 тактов — около 8 минут.
+/// The same for an already running device: silence after successful replies
+/// indicates a stuck USB channel (port open, no data). The threshold is
+/// longer: normal silence during a measurement must not break the session.
+/// 120 polls — about 8 minutes.
 const SILENT_POLLS_WHILE_READY: u32 = 120;
-/// Запасное число проходов, если в выгрузке не нашлось заголовка блока
-/// (`Block N Number of Measurements K`): обычно профиль сам сообщает K
-/// (1, 2, 3, 5, 7, …), и плагин усредняет ровно этот блок.
+/// Fallback run count when the download has no block header
+/// (`Block N Number of Measurements K`): normally the profile reports K itself
+/// (1, 2, 3, 5, 7, …), and the plugin averages exactly that block.
 const RUNS_PER_MEASUREMENT: usize = 3;
 
-/// Драйвер счётчика; одно состояние на устройство.
+/// Counter driver; one state per device.
 #[derive(Default)]
 pub struct Pamas {
-    /// Число записей в памяти прибора на прошлом удачном такте.
+    /// Record count in the device memory at the last successful poll.
     last_count: Option<u64>,
-    /// Смещение локального времени прибора от UTC, минуты
+    /// Offset of the device local time from UTC, minutes
     /// (`[device.wasm].options` → `{"tz_offset_min": 180}`).
     tz_offset_min: i64,
-    /// Удалять записи из памяти прибора после каждой успешной выгрузки
+    /// Delete records from the device memory after every successful download
     /// (`[device.wasm].options` → `{"clear_after_download": true}`).
     clear_after_download: bool,
-    /// Удалять записи, когда в памяти накопилось не меньше N измерений
+    /// Delete records when at least N measurements have accumulated in memory
     /// (`[device.wasm].options` → `{"clear_when_records_above": 900}`).
-    /// Очистка по порогу — редкая операция: ресурс памяти прибора не тратится
-    /// на каждое испытание.
+    /// Threshold clearing is a rare operation: the device memory resource is
+    /// not spent on every test.
     clear_when_records_above: Option<u64>,
-    /// Прибор ещё ни разу не ответил на `MPN` с момента `configure`.
+    /// The device has not answered `MPN` since `configure` yet.
     awaiting_first_reply: bool,
-    /// Подряд идущие такты без ответа на `MPN` (до первого ответа и после).
+    /// Consecutive polls without an `MPN` reply (both before the first reply
+    /// and after).
     silent_polls: u32,
 }
 
@@ -94,7 +96,7 @@ impl DevicePlugin for Pamas {
         self.tz_offset_min = protocol::parse_tz_offset_min(config);
         self.clear_after_download = protocol::parse_clear_after_download(config);
         self.clear_when_records_above = protocol::parse_clear_when_records_above(config);
-        // Мусор, оставшийся с прошлой сессии (обрыв посреди строки).
+        // Garbage left from the previous session (a line cut mid-way).
         let _ = serial_clear_input();
         log_info(format!(
             "PAMAS S40 reader configured (tz_offset_min={}, clear_after_download={}, \
@@ -106,12 +108,12 @@ impl DevicePlugin for Pamas {
 
     fn poll(&mut self) -> Result<Vec<TagUpdate>, String> {
         let Some(count) = query_count()? else {
-            // Прибор молчит: возможно, занят измерением. Но если молчание
-            // затянулось, линия считается мёртвой и хост закрывает/заново
-            // открывает порт. Раньше это правило действовало только до
-            // первого ответа: после сна/сбоя USB порт оставался «открытым»,
-            // `poll` вечно возвращал Ok(empty), статус застревал в error, а
-            // новое измерение терялось.
+            // The device is silent: it may be busy measuring. But if the
+            // silence drags on, the line is considered dead and the host
+            // closes/reopens the port. Previously this rule applied only until
+            // the first reply: after sleep/failure the USB port stayed "open",
+            // `poll` returned Ok(empty) forever, the status stuck in error, and
+            // a new measurement was lost.
             self.silent_polls = self.silent_polls.saturating_add(1);
             let limit = if self.awaiting_first_reply {
                 SILENT_POLLS_BEFORE_RECONNECT
@@ -128,9 +130,10 @@ impl DevicePlugin for Pamas {
         };
         self.awaiting_first_reply = false;
         self.silent_polls = 0;
-        // Первый такт после старта: только запоминаем число записей и ничего
-        // не выгружаем. Иначе `DL M` на старте открывает на приборе окно
-        // «скачать результаты…» с таймаутом; ждём именно нового измерения.
+        // First poll after start: only remember the record count, download
+        // nothing. Otherwise `DL M` at startup opens the "download results…"
+        // window on the device with a timeout; wait for a new measurement
+        // specifically.
         let Some(previous) = self.last_count else {
             self.last_count = Some(count);
             log_debug(format!(
@@ -138,11 +141,10 @@ impl DevicePlugin for Pamas {
             ));
             return Ok(Vec::new());
         };
-        // Выгружаем только когда память изменилась. Никаких периодических
-        // повторных выгрузок «на всякий случай»: каждая выгрузка открывает на
-        // приборе окно «скачать результаты…», в простое это раздражает
-        // оператора и провоцирует таймауты. Очистку памяти просто принимаем
-        // к сведению (счётчик упал).
+        // Download only when the memory changed. No periodic re-downloads
+        // "just in case": every download opens the "download results…" window
+        // on the device, annoys the operator while idle and provokes timeouts.
+        // A memory clear is simply noted (the counter dropped).
         if count == 0 {
             if previous != 0 {
                 log_debug("memory cleared, waiting for a new measurement");
@@ -153,18 +155,18 @@ impl DevicePlugin for Pamas {
         if count == previous {
             return Ok(Vec::new());
         }
-        // Память изменилась — выгружаем и усредняем последние записи (проходы
-        // последней пробы).
+        // The memory changed — download and average the last records (runs of
+        // the last sample).
         let Some(download) = download()? else {
-            // Рукопожатие не состоялось — повторим в следующий такт.
+            // Handshake failed — retry on the next poll.
             return Ok(Vec::new());
         };
         self.last_count = Some(count);
         let rows = &download.rows;
-        // Сколько проходов пришло в текущей пробе: граница — заголовок блока
-        // (`Block N Number of Measurements K`). У разных профилей K разное
-        // (1, 2, 3, 5, 7, …), поэтому фиксированная тройка — только запасной
-        // вариант, когда заголовка в выгрузке не оказалось.
+        // How many runs arrived in the current sample: the boundary is the
+        // block header (`Block N Number of Measurements K`). K differs between
+        // profiles (1, 2, 3, 5, 7, …), so the fixed three is only a fallback
+        // when the download has no header.
         let runs_count = match download.last_block_declared {
             Some(declared) => {
                 if download.last_block_runs == 0 {
@@ -192,7 +194,7 @@ impl DevicePlugin for Pamas {
         let Some(measurement) = protocol::average_measurements(runs) else {
             log_warn(format!(
                 "download finished but no measurement rows parsed (count={count}); \
-                 check the wire format in docs/dev/FIELD_DEVICE_PROTOCOLS.md"
+                 check the wire format against the device output"
             ));
             return Ok(Vec::new());
         };
@@ -203,10 +205,10 @@ impl DevicePlugin for Pamas {
             runs.len()
         ));
         let updates = updates(&measurement, download.volume_ml, self.tz_offset_min);
-        // Очистка памяти: либо явная «после каждой выгрузки», либо по порогу
-        // заполнения (например, 900 из 1030 измерений). Записи уже в
-        // обновлениях тегов: ошибка очистки не отменяет публикацию — память
-        // прибора разберётся в следующий такт.
+        // Memory clear: either explicit "after every download", or by the fill
+        // threshold (for example, 900 of 1030 measurements). The records are
+        // already in the tag updates: a clear failure does not cancel
+        // publication — the device memory will be handled on the next poll.
         let occupied = download.rows.len() as u64;
         let clear_reason = if self.clear_after_download {
             Some("clear_after_download".to_string())
@@ -225,9 +227,10 @@ impl DevicePlugin for Pamas {
     }
 }
 
-/// `MPN` — число записей в памяти. `Ok(None)` — прибор молчит (таймаут).
+/// `MPN` — record count in memory. `Ok(None)` — the device is silent
+/// (timeout).
 fn query_count() -> Result<Option<u64>, String> {
-    // Как в рабочем скрипте: ID/MPN уходят без контрольной суммы.
+    // As in the working script: ID/MPN are sent without a checksum.
     serial_write(b"MPN\r")?;
     let deadline = now_ms().saturating_add(u64::from(REPLY_TIMEOUT_MS));
     loop {
@@ -241,9 +244,9 @@ fn query_count() -> Result<Option<u64>, String> {
         if line.is_empty() {
             continue;
         }
-        // Сырой ответ — в debug-лог (диагностика формата на стенде).
+        // Raw reply to the debug log (wire-format diagnostics on the bench).
         log_debug(format!("MPN rx: {line:?}"));
-        // Строка измерения, прилетевшая не в свой момент, — не ответ на MPN.
+        // A measurement line arriving at the wrong moment is not an MPN reply.
         if line.contains('/') || line.contains(':') {
             log_debug(format!("MPN: unexpected line {line:?}"));
             continue;
@@ -257,7 +260,8 @@ fn query_count() -> Result<Option<u64>, String> {
     }
 }
 
-/// Ответ MPN — короткое число (`3` или `MPN 3`), чтобы не спутать с мусором.
+/// MPN reply — a short number (`3` or `MPN 3`) so it cannot be confused with
+/// garbage.
 fn parse_count(reply: &str) -> Option<u64> {
     let tokens: Vec<&str> = reply.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 2 {
@@ -266,11 +270,12 @@ fn parse_count(reply: &str) -> Option<u64> {
     tokens.iter().find_map(|t| t.parse::<u64>().ok())
 }
 
-/// Удалить все записи из памяти прибора — `ME` (вендорская команда «Delete
-/// data in memory»; восстановлена из IL `S40_Download2.exe`, метод
-/// `deleteData()`). Кадр строится как у `DL M`, с контрольной суммой:
-/// `ME<0146>`; прибор отвечает `!<0033>`, и ПО зеркалит ответ тем же кадром.
-/// Ответ только логируем: его формат у разных прошивок может отличаться.
+/// Delete all records from the device memory — `ME` (the vendor command
+/// "Delete data in memory"; recovered from the IL of `S40_Download2.exe`,
+/// method `deleteData()`). The frame is built like `DL M`, with a checksum:
+/// `ME<0146>`; the device replies `!<0033>`, and the software mirrors the
+/// reply with the same frame. The reply is only logged: its format may differ
+/// between firmware versions.
 fn clear_memory() -> Result<(), String> {
     let command = protocol::with_checksum("ME");
     let handshake = protocol::with_checksum("!");
@@ -289,22 +294,22 @@ fn clear_memory() -> Result<(), String> {
     Ok(())
 }
 
-/// Итог выгрузки памяти прибора.
+/// Result of a device memory download.
 struct Download {
-    /// Все распознанные строки измерений (в порядке выгрузки).
+    /// All parsed measurement rows (in download order).
     rows: Vec<Measurement>,
-    /// Объём пробы из последнего заголовка `MeasVolume:` (для класса ГОСТ).
+    /// Sample volume from the last `MeasVolume:` header (for the GOST class).
     volume_ml: Option<f64>,
-    /// Фактическое число строк измерений в последнем блоке (текущая проба).
+    /// Actual number of measurement rows in the last block (current sample).
     last_block_runs: usize,
-    /// Заявленное в последнем заголовке блока число проходов.
+    /// Run count declared in the last block header.
     last_block_declared: Option<usize>,
 }
 
-/// Полная выгрузка памяти: `DL M<0253>` → `!<0033>` → строки с `!` → `!mea`.
+/// Full memory download: `DL M<0253>` → `!<0033>` → rows with `!` → `!mea`.
 ///
-/// `Ok(None)` — рукопожатие не состоялось (прибор занят);
-/// `Ok(Some(download))` — выгрузка завершена (строки могут быть и пустыми).
+/// `Ok(None)` — the handshake failed (device busy);
+/// `Ok(Some(download))` — the download completed (rows may be empty).
 fn download() -> Result<Option<Download>, String> {
     serial_write(format!("{}\r", protocol::with_checksum("DL M")).as_bytes())?;
     if !wait_handshake()? {
@@ -325,21 +330,22 @@ fn download() -> Result<Option<Download>, String> {
             break;
         }
         let Some(line) = read_line(remaining.min(u64::from(REPLY_TIMEOUT_MS)) as u32)? else {
-            // Тишина: конец выгрузки или обрыв — в обоих случаях прекращаем.
+            // Silence: end of download or a broken link — stop in both cases.
             break;
         };
         if line.starts_with("!mea") {
-            // Финальное подтверждение сессии: вендорское ПО на строку `!mea `
-            // отвечает `!` (метод `readResult`); прибор подтверждение
-            // игнорирует — следующая команда отвечает сразу (проверено
-            // трейсом).
+            // Final session acknowledgement: the vendor software replies `!`
+            // to the `!mea ` line (method `readResult`); the device ignores the
+            // acknowledgement — the next command replies immediately (verified
+            // by a trace).
             serial_write(b"!\r")?;
             break;
         }
-        // Сырая строка прибора — в debug-лог (диагностика формата на стенде).
+        // Raw device line to the debug log (wire-format diagnostics on the
+        // bench).
         log_debug(format!("rx: {line:?}"));
-        // Заголовки блоков и сообщения прибору тоже подтверждаем наравне со
-        // строками измерений (голый `!`).
+        // Block headers and device messages are acknowledged just like
+        // measurement rows (a bare `!`).
         match parser.push_line(&line) {
             protocol::DownloadLine::BlockHeader(expected) => {
                 log_debug(format!("block header: {expected} measurement(s)"));
@@ -354,7 +360,7 @@ fn download() -> Result<Option<Download>, String> {
                 }
             }
         }
-        // Подтверждение каждой принятой строки (голый `!`).
+        // Acknowledge every accepted line (a bare `!`).
         serial_write(b"!\r")?;
     }
     Ok(Some(Download {
@@ -365,7 +371,7 @@ fn download() -> Result<Option<Download>, String> {
     }))
 }
 
-/// Ждём рукопожатие `!` на `DL M`. `Ok(false)` — прибор молчит.
+/// Wait for the `!` handshake to `DL M`. `Ok(false)` — the device is silent.
 fn wait_handshake() -> Result<bool, String> {
     let deadline = now_ms().saturating_add(u64::from(REPLY_TIMEOUT_MS));
     loop {
@@ -383,7 +389,7 @@ fn wait_handshake() -> Result<bool, String> {
     }
 }
 
-/// Строка ответа (до `\r`) без терминатора; `Ok(None)` — таймаут.
+/// Reply line (up to `\r`) without the terminator; `Ok(None)` — timeout.
 fn read_line(timeout_ms: u32) -> Result<Option<String>, String> {
     match serial_read_until(b'\r', timeout_ms)? {
         Some(bytes) => {
@@ -394,13 +400,13 @@ fn read_line(timeout_ms: u32) -> Result<Option<String>, String> {
     }
 }
 
-/// Обновления тегов для одной записи измерения. `class` — целое ГОСТ 17216
-/// («00» хранится как 0, 18 — «>17»), `timestamp` — unix-секунды по часам
-/// прибора (`dword`); часы прибора считаются UTC плюс `tz_offset_min` из
-/// `[device.wasm].options`.
+/// Tag updates for one measurement record. `class` is a GOST 17216 integer
+/// ("00" is stored as 0, 18 is ">17"), `timestamp` is Unix seconds by the
+/// device clock (`dword`); the device clock is treated as UTC plus
+/// `tz_offset_min` from `[device.wasm].options`.
 fn updates(m: &Measurement, volume_ml: Option<f64>, tz_offset_min: i64) -> Vec<TagUpdate> {
-    // NaN/±Inf в теги не публикуются: средние значения должны быть числами
-    // (NaN = 0), иначе SCADA/скрипты получают пустые/битые средние.
+    // NaN/±Inf are not published to tags: averages must be numbers (NaN = 0),
+    // otherwise SCADA/scripts receive empty or corrupt averages.
     fn finite_or_zero(value: f64) -> f64 {
         if value.is_finite() { value } else { 0.0 }
     }
@@ -408,9 +414,10 @@ fn updates(m: &Measurement, volume_ml: Option<f64>, tz_offset_min: i64) -> Vec<T
     for (name, value) in CHANNELS.iter().zip(m.counts.iter()) {
         out.push(tag_value(name, finite_or_zero(*value as f64)));
     }
-    // Прибор класс по линии не передаёт (в выгрузке его дописывает ПО PAMAS).
-    // Если строка всё же пришла с классом (формат `… -> 11`) — берём его,
-    // иначе считаем по ГОСТ 17216 из счётчиков и объёма пробы.
+    // The device does not transmit the class on the line (the PAMAS software
+    // appends it to the download). If a row does arrive with a class (format
+    // `… -> 11`), use it; otherwise compute it per GOST 17216 from the counts
+    // and the sample volume.
     let class = match protocol::class_value(m.class.as_deref()) {
         Some(value) => Some(value as i32),
         None => match volume_ml {
@@ -430,7 +437,8 @@ fn updates(m: &Measurement, volume_ml: Option<f64>, tz_offset_min: i64) -> Vec<T
         },
     };
     if let Some(value) = class {
-        // Класс «00» (внутренний -1) в int-теге неотличим от «0» — храним 0.
+        // Class "00" (internal -1) is indistinguishable from "0" in an int
+        // tag — store 0.
         let value = if value == -1 { 0 } else { value };
         out.push(tag_value(CLASS_TAG, f64::from(value)));
     }

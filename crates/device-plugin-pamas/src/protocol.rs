@@ -1,14 +1,14 @@
-//! Чистая логика протокола PAMAS S40: контрольная сумма, кадры, разбор строк
-//! измерения. Не зависит от WASM и хоста — тестируется нативно.
+//! Pure PAMAS S40 protocol logic: checksum, frames, measurement row parsing.
+//! Independent of WASM and the host — tested natively.
 //!
-//! Источники: `docs/dev/FIELD_DEVICE_PROTOCOLS.md` (§2) и реальная выгрузка
-//! прибора (строки измерений вида
+//! Sources: the PAMAS S40 download protocol notes and a real device download
+//! (measurement rows like
 //! `07/23/2026	09:27:15	55427	…	0	->	11`).
 
-/// Число каналов измерения прибора (>2.00 … >200.00 мкм).
+/// Number of measurement channels of the device (>2.00 … >200.00 µm).
 pub const CHANNEL_COUNT: usize = 16;
 
-/// Одна запись измерения из памяти прибора.
+/// One measurement record from the device memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measurement {
     pub year: u16,
@@ -17,15 +17,15 @@ pub struct Measurement {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
-    /// Накопленные счётчики по каналам в порядке прибора.
+    /// Accumulated counts by channel in device order.
     pub counts: [u64; CHANNEL_COUNT],
-    /// Класс чистоты — поле после `->` как есть (GOST 17216 и т.п.);
-    /// строкой, чтобы не терять нечисловые варианты (ISO 4406 `x/y/z`).
+    /// Cleanliness class — the field after `->` as is (GOST 17216 etc.);
+    /// kept as a string to preserve non-numeric variants (ISO 4406 `x/y/z`).
     pub class: Option<String>,
 }
 
 impl Measurement {
-    /// Нормализованная метка времени «ГГГГ-ММ-ДД ЧЧ:ММ:СС» (часы прибора).
+    /// Normalized timestamp "YYYY-MM-DD HH:MM:SS" (device clock).
     pub fn timestamp_text(&self) -> String {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -33,8 +33,8 @@ impl Measurement {
         )
     }
 
-    /// Unix-время измерения в секундах, если считать часы прибора как UTC;
-    /// локальное смещение прибора добавляет вызывающая сторона (`tz_offset_min`).
+    /// Unix time of the measurement in seconds, treating the device clock as
+    /// UTC; the device local offset is added by the caller (`tz_offset_min`).
     pub fn timestamp_unix_s(&self) -> i64 {
         days_from_civil(self.year as i64, self.month as i64, self.day as i64) * 86_400
             + self.hour as i64 * 3_600
@@ -43,25 +43,25 @@ impl Measurement {
     }
 }
 
-/// Среднее арифметическое проходов одной пробы (последние записи выгрузки).
+/// Arithmetic mean of the runs of one sample (the last downloaded records).
 ///
-/// Число проходов у разных профилей разное (1, 2, 3, 5, 7, …): границу
-/// последней пробы задаёт заголовок `Block N Number of Measurements K` — его
-/// разбирает [`DownloadParser`], драйвер усредняет ровно этот блок. Счётчики
-/// усредняются по каналам
-/// независимо и округляются к ближайшему целому; время берётся у последнего
-/// прохода (окончание измерения). Класс остаётся приборным, только если все
-/// проходы сообщили один и тот же; иначе `None` — его пересчитают из
-/// усреднённых счётчиков и объёма пробы (`gost17216_class`).
+/// The number of runs differs between profiles (1, 2, 3, 5, 7, …): the
+/// boundary of the last sample is set by the `Block N Number of Measurements K`
+/// header — [`DownloadParser`] parses it, and the driver averages exactly that
+/// block. Counts are averaged per channel independently and rounded to the
+/// nearest integer; the time is taken from the last run (measurement end).
+/// The class stays the device-reported one only if all runs reported the same
+/// value; otherwise `None` — it is recomputed from the averaged counts and the
+/// sample volume (`gost17216_class`).
 ///
-/// `None` — список проходов пуст.
+/// `None` — the run list is empty.
 pub fn average_measurements(rows: &[Measurement]) -> Option<Measurement> {
     let last = rows.last()?;
     let divisor = rows.len() as u128;
     let mut counts = [0u64; CHANNEL_COUNT];
     for (channel, slot) in counts.iter_mut().enumerate() {
         let sum: u128 = rows.iter().map(|row| u128::from(row.counts[channel])).sum();
-        // Целочисленное деление с округлением к ближайшему.
+        // Integer division rounded to the nearest.
         *slot = ((sum + divisor / 2) / divisor) as u64;
     }
     let first_class = rows.first().and_then(|row| row.class.as_deref());
@@ -83,20 +83,20 @@ pub fn average_measurements(rows: &[Measurement]) -> Option<Measurement> {
     })
 }
 
-/// Класс чистоты из строки измерения как целое (GOST 17216).
-/// `ISO 4406` (`x/y/z`) целым не представляется — `None`.
+/// Cleanliness class from a measurement row as an integer (GOST 17216).
+/// `ISO 4406` (`x/y/z`) cannot be represented as an integer — `None`.
 pub fn class_value(class: Option<&str>) -> Option<u32> {
     class?.trim().parse::<u32>().ok()
 }
 
-/// Таблица 1 ГОСТ 17216-2001 ровно в том виде, в каком её использует ПО
-/// прибора (`S40_Download2.NormGOST17216.m_table_100ml_AC_table1`,
-/// получена из IL вендорской сборки).
+/// GOST 17216-2001 Table 1 exactly as the device software uses it
+/// (`S40_Download2.NormGOST17216.m_table_100ml_AC_table1`, recovered from the
+/// IL of the vendor build).
 ///
-/// Строка `r` — класс `r − 1` (строка 0 → «00»); столбцы 2..7 — полосы
-/// размеров (2, 5], (5, 10], (10, 25], (25, 50], (50, 100], (100, 200] мкм.
-/// Значение — допустимое число частиц на 100 мл; `-2` — полоса для класса
-/// и всех последующих не нормируется.
+/// Row `r` — class `r − 1` (row 0 → "00"); columns 2..7 — size bands
+/// (2, 5], (5, 10], (10, 25], (25, 50], (50, 100], (100, 200] µm.
+/// The value is the allowed particle count per 100 ml; `-2` — the band is not
+/// normalized for this class and all subsequent ones.
 const GOST17216_TABLE1: [[i32; 8]; 19] = [
     [800, 400, 32, 8, 4, 1, 0, -1],
     [1600, 800, 63, 16, 8, 2, 0, 0],
@@ -119,8 +119,8 @@ const GOST17216_TABLE1: [[i32; 8]; 19] = [
     [-2, -2, -2, -2, -2, -2, 12500, 3150],
 ];
 
-/// Полосы ГОСТ 17216: индексы нижнего и верхнего пороговых каналов
-/// (`counts`) для столбцов 2..7 таблицы выше.
+/// GOST 17216 bands: indices of the lower and upper threshold channels
+/// (`counts`) for columns 2..7 of the table above.
 const GOST17216_BANDS: [(usize, usize); 6] = [
     (0, 3),   // (2, 5]
     (3, 7),   // (5, 10]
@@ -130,16 +130,15 @@ const GOST17216_BANDS: [(usize, usize); 6] = [
     (13, 15), // (100, 200]
 ];
 
-/// Класс чистоты по ГОСТ 17216-2001 — тот же расчёт, что выполняет ПО
-/// прибора: для каждой полосы размеров берётся дифференциальный счёт
-/// (`counts[нижний] - counts[верхний]`), нормируется на 100 мл по объёму
-/// пробы, ищется первая строка таблицы, где счёт не превышает лимит;
-/// результат — максимум по полосам.
+/// GOST 17216-2001 cleanliness class — the same calculation the device
+/// software performs: for each size band take the differential count
+/// (`counts[lower] - counts[upper]`), normalize to 100 ml by the sample
+/// volume, find the first table row where the count does not exceed the limit;
+/// the result is the maximum across bands.
 ///
-/// Значения: `-1` — класс «00», `0..=17` — класс, `18` — «>17» (за
-/// пределами шкалы), `-3` — не определено (объём ≤ 0 или все полосы вне
-/// таблицы; на реальных данных недостижимо — полоса (100, 200] всегда даёт
-/// результат).
+/// Values: `-1` — class "00", `0..=17` — the class, `18` — ">17" (beyond the
+/// scale), `-3` — undefined (volume ≤ 0 or all bands outside the table; not
+/// reachable on real data — the (100, 200] band always yields a result).
 pub fn gost17216_class(counts: &[u64; CHANNEL_COUNT], volume_ml: f64) -> i32 {
     if !(volume_ml > 0.0) {
         return -3;
@@ -153,12 +152,13 @@ pub fn gost17216_class(counts: &[u64; CHANNEL_COUNT], volume_ml: f64) -> i32 {
         for (row, limits) in GOST17216_TABLE1.iter().enumerate() {
             let limit = limits[column];
             if limit == -2 {
-                // Полоса не нормируется: вклад в класс отсутствует.
+                // The band is not normalized: it contributes nothing to the
+                // class.
                 break;
             }
             if per_100_ml > f64::from(limit) {
                 if row == GOST17216_TABLE1.len() - 1 && class == -3 {
-                    class = 18; // За пределами таблицы — «>17».
+                    class = 18; // Beyond the table — ">17".
                 }
                 continue;
             }
@@ -172,10 +172,10 @@ pub fn gost17216_class(counts: &[u64; CHANNEL_COUNT], volume_ml: f64) -> i32 {
     result
 }
 
-/// `MeasVolume: 10.0` из потока выгрузки — объём пробы в мл. `None`, если
-/// строка не про объём или число не разобралось; значения ≤ 0 не
-/// принимаются (ПО прибора класс для них не считает). Разделитель дробной
-/// части — точка или запятая, хвост («ml» и пр.) отбрасывается.
+/// `MeasVolume: 10.0` from the download stream — sample volume in ml. `None`
+/// if the line is not about volume or the number cannot be parsed; values ≤ 0
+/// are rejected (the device software does not compute a class for them). The
+/// fractional separator is a dot or a comma; the tail ("ml" etc.) is dropped.
 pub fn parse_meas_volume(line: &str) -> Option<f64> {
     let rest = line.split_once("MeasVolume:")?.1.trim();
     let end = rest
@@ -191,20 +191,19 @@ pub fn parse_meas_volume(line: &str) -> Option<f64> {
     (value > 0.0).then_some(value)
 }
 
-/// Число проходов из заголовка блока выгрузки:
+/// Run count from the download block header:
 /// `Block 1\t Number of Measurements 3`.
 ///
-/// Строка заголовка разбирается по словам, а не по точному тексту: у разных
-/// прошивок/профилей разделители отличаются (табы, несколько пробелов,
-/// `:` после `Measurements`, NBSP), а к хвосту может быть приписана сумма
-/// `<dddd>` — как у строк измерений. `None` — не заголовок блока или в нём
-/// ноль проходов.
+/// The header line is parsed by words, not by exact text: different firmware
+/// profiles use different separators (tabs, multiple spaces, `:` after
+/// `Measurements`, NBSP), and a checksum `<dddd>` may be appended to the tail,
+/// as on measurement rows. `None` — not a block header or zero runs.
 pub fn parse_block_header(line: &str) -> Option<usize> {
     let line = strip_checksum(line);
-    // Любой не-ASCII-разделитель (в т.ч. невалидный байт cp1251, который
-    // `from_utf8_lossy` превращает в U+FFFD) считаем пробелом: слова
-    // заголовка остаются целыми, а `number of measurements` находится
-    // независимо от фактических разделителей.
+    // Treat any non-ASCII separator (including an invalid cp1251 byte, which
+    // `from_utf8_lossy` turns into U+FFFD) as a space: header words stay
+    // intact and `number of measurements` is found regardless of the actual
+    // separators.
     let words: Vec<String> = line
         .to_ascii_lowercase()
         .chars()
@@ -225,39 +224,39 @@ pub fn parse_block_header(line: &str) -> Option<usize> {
         .filter(|count| *count > 0)
 }
 
-/// Итог разбора одной строки выгрузки памяти.
+/// Result of parsing one memory download line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DownloadLine {
-    /// Заголовок блока: заявленное число измерений в пробе.
+    /// Block header: the declared number of measurements in the sample.
     BlockHeader(usize),
-    /// Объём пробы, мл.
+    /// Sample volume, ml.
     Volume(f64),
-    /// Строка измерения (сохранена в накопителе).
+    /// Measurement row (stored in the accumulator).
     Measurement,
-    /// Прочие строки (заголовки колонок, сообщения, пустые).
+    /// Other lines (column headers, messages, empty).
     Other,
 }
 
-/// Накопитель потока выгрузки памяти прибора.
+/// Accumulator for the device memory download stream.
 ///
-/// Раскладывает строки на измерения и запоминает границу последнего блока:
-/// по ней драйвер понимает, сколько проходов пришло в текущей пробе (прибор
-/// пишет это число в заголовке `Block N Number of Measurements K`, но K у
-/// разных профилей разное — 1, 2, 3, 5, 7, …).
+/// Splits lines into measurements and remembers the last block boundary: it
+/// tells the driver how many runs arrived in the current sample (the device
+/// writes this number in the `Block N Number of Measurements K` header, but K
+/// differs between profiles — 1, 2, 3, 5, 7, …).
 #[derive(Debug, Default)]
 pub struct DownloadParser {
-    /// Распознанные строки измерений в порядке выгрузки.
+    /// Recognized measurement rows in download order.
     pub rows: Vec<Measurement>,
-    /// Объём пробы из последнего заголовка `MeasVolume:`.
+    /// Sample volume from the last `MeasVolume:` header.
     pub volume_ml: Option<f64>,
-    /// Фактическое число строк измерений после последнего заголовка блока.
+    /// Actual number of measurement rows after the last block header.
     pub last_block_runs: usize,
-    /// Заявленное в последнем заголовке число проходов (для проверки).
+    /// Run count declared in the last header (for validation).
     pub last_block_declared: Option<usize>,
 }
 
 impl DownloadParser {
-    /// Разобрать одну строку выгрузки (без финального `!mea`).
+    /// Parse one download line (without the final `!mea`).
     pub fn push_line(&mut self, line: &str) -> DownloadLine {
         if let Some(declared) = parse_block_header(line) {
             self.last_block_declared = Some(declared);
@@ -277,8 +276,9 @@ impl DownloadParser {
     }
 }
 
-/// Число дней от 1970-01-01 до `y-m-d` (алгоритм Howard Hinnant
-/// `days_from_civil`; годы 2000–2099, диапазон проверен разбором даты).
+/// Number of days from 1970-01-01 to `y-m-d` (Howard Hinnant's
+/// `days_from_civil` algorithm; years 2000–2099, the range is validated by
+/// date parsing).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -289,10 +289,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Смещение локального времени прибора от UTC в минутах из опций плагина
-/// (`[device.wasm].options`, свободный JSON): `{"tz_offset_min": 180}`.
-/// Без ключа или при мусоре — 0 (часы прибора считаются UTC).
-/// Значение ограничивается реальным диапазоном часовых поясов ±14 часов.
+/// Device local time offset from UTC in minutes from the plugin options
+/// (`[device.wasm].options`, free-form JSON): `{"tz_offset_min": 180}`.
+/// Missing key or garbage — 0 (the device clock is treated as UTC).
+/// The value is clamped to the real timezone range ±14 hours.
 pub fn parse_tz_offset_min(options: &str) -> i64 {
     const KEY: &str = "\"tz_offset_min\"";
     let Some(key) = options.find(KEY) else {
@@ -318,10 +318,10 @@ pub fn parse_tz_offset_min(options: &str) -> i64 {
     (sign * value).clamp(-14 * 60, 14 * 60)
 }
 
-/// Признак «после выгрузки удалить записи из памяти прибора» из опций
-/// плагина (`[device.wasm].options`, свободный JSON):
-/// `{"clear_after_download": true}`. Без ключа или при мусоре — `false`:
-/// память прибора не трогаем, пока это не попросили явно.
+/// "Delete records from the device memory after download" flag from the
+/// plugin options (`[device.wasm].options`, free-form JSON):
+/// `{"clear_after_download": true}`. Missing key or garbage — `false`:
+/// the device memory is left untouched unless explicitly requested.
 pub fn parse_clear_after_download(options: &str) -> bool {
     const KEY: &str = "\"clear_after_download\"";
     let Some(key) = options.find(KEY) else {
@@ -334,10 +334,10 @@ pub fn parse_clear_after_download(options: &str) -> bool {
     rest[colon + 1..].trim_start().starts_with("true")
 }
 
-/// Порог заполнения памяти из опций плагина (`[device.wasm].options`,
-/// свободный JSON): `{"clear_when_records_above": 900}` — удалять записи
-/// после выгрузки, когда в памяти накопилось не меньше N измерений.
-/// `None` — порог не задан (память по заполнению не очищается).
+/// Memory fill threshold from the plugin options (`[device.wasm].options`,
+/// free-form JSON): `{"clear_when_records_above": 900}` — delete records
+/// after a download when at least N measurements have accumulated in memory.
+/// `None` — no threshold set (memory is not cleared by fill level).
 pub fn parse_clear_when_records_above(options: &str) -> Option<u64> {
     const KEY: &str = "\"clear_when_records_above\"";
     let key = options.find(KEY)?;
@@ -351,18 +351,18 @@ pub fn parse_clear_when_records_above(options: &str) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
-/// Контрольная сумма PAMAS: сумма байт тела по модулю 10000
+/// PAMAS checksum: sum of the body bytes modulo 10000
 /// (`DL M` → 253, `!` → 33).
 pub fn checksum_sum10000(body: &[u8]) -> u16 {
     (body.iter().map(|b| u32::from(*b)).sum::<u32>() % 10_000) as u16
 }
 
-/// Кадр команды с суммой: `DL M` → `DL M<0253>`.
+/// Command frame with the checksum: `DL M` → `DL M<0253>`.
 pub fn with_checksum(body: &str) -> String {
     format!("{body}<{:04}>", checksum_sum10000(body.as_bytes()))
 }
 
-/// Убрать хвостовую сумму вида `<0253>` из строки ответа (если она есть).
+/// Strip the trailing checksum like `<0253>` from a reply line (if present).
 pub fn strip_checksum(line: &str) -> &str {
     let t = line.trim_end();
     if t.len() < 6 {
@@ -379,8 +379,8 @@ pub fn strip_checksum(line: &str) -> &str {
     t
 }
 
-/// Разобрать строку измерения. Терпим к разделителям (таб/пробелы) и к
-/// хвостовой сумме; строки заголовков и сообщения прибора возвращают `None`.
+/// Parse a measurement row. Tolerant to separators (tab/spaces) and to the
+/// trailing checksum; header lines and device messages return `None`.
 pub fn parse_measurement(line: &str) -> Option<Measurement> {
     let line = strip_checksum(line);
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -389,7 +389,7 @@ pub fn parse_measurement(line: &str) -> Option<Measurement> {
     }
     let (date, time, mut i) = find_datetime(&tokens)?;
 
-    // После времени — подряд идущие целые (счётчики), затем `->` и класс.
+    // After the time — consecutive integers (counts), then `->` and the class.
     let mut counts: Vec<u64> = Vec::with_capacity(CHANNEL_COUNT);
     let mut class: Option<String> = None;
     while i < tokens.len() {
@@ -407,7 +407,8 @@ pub fn parse_measurement(line: &str) -> Option<Measurement> {
     if counts.len() < CHANNEL_COUNT {
         return None;
     }
-    // Вариант без `->`: лишнее число после каналов считаем классом.
+    // Variant without `->`: treat the extra number after the channels as the
+    // class.
     if class.is_none() && counts.len() > CHANNEL_COUNT {
         class = counts[CHANNEL_COUNT..].last().map(u64::to_string);
     }
@@ -430,7 +431,7 @@ pub fn parse_measurement(line: &str) -> Option<Measurement> {
 type Date = (u16, u8, u8);
 type Time = (u8, u8, u8);
 
-/// Первая пара «дата ЧЧ:ММ:СС»; возвращает позицию после времени.
+/// The first pair "date HH:MM:SS"; returns the position after the time.
 fn find_datetime(tokens: &[&str]) -> Option<(Date, Time, usize)> {
     for i in 0..tokens.len().saturating_sub(1) {
         if let (Some(date), Some(time)) = (parse_date(tokens[i]), parse_time(tokens[i + 1])) {
@@ -440,8 +441,8 @@ fn find_datetime(tokens: &[&str]) -> Option<(Date, Time, usize)> {
     None
 }
 
-/// `ММ/ДД/ГГГГ` (как в трассе) или `ДД.ММ.ГГГГ`; месяц/день меняются местами,
-/// если первое число больше 12.
+/// `MM/DD/YYYY` (as in the trace) or `DD.MM.YYYY`; month/day are swapped if
+/// the first number is greater than 12.
 fn parse_date(token: &str) -> Option<Date> {
     let parts: Vec<&str> = token.split(['/', '.']).collect();
     if parts.len() != 3 || parts[2].len() != 4 {
@@ -453,7 +454,8 @@ fn parse_date(token: &str) -> Option<Date> {
     if !(1..=31).contains(&a) || !(1..=31).contains(&b) || !(2000..=2099).contains(&year) {
         return None;
     }
-    // 07/23/2026 — первое число месяц; 23.07.2026 — первое число день.
+    // 07/23/2026 — the first number is the month; 23.07.2026 — the first
+    // number is the day.
     let (month, day) = if a > 12 { (b, a) } else { (a, b) };
     if month > 12 {
         return None;
@@ -461,7 +463,7 @@ fn parse_date(token: &str) -> Option<Date> {
     Some((year as u16, month as u8, day as u8))
 }
 
-/// `ЧЧ:ММ:СС`.
+/// `HH:MM:SS`.
 fn parse_time(token: &str) -> Option<Time> {
     let parts: Vec<&str> = token.split(':').collect();
     if parts.len() != 3 {
@@ -480,7 +482,7 @@ fn parse_time(token: &str) -> Option<Time> {
 mod tests {
     use super::*;
 
-    /// Три реальных строки из выгрузки стенда (таб-разделители).
+    /// Three real rows from the bench download (tab separators).
     const ROW_1: &str = "07/23/2026\t09:27:15\t55427\t29691\t16348\t9390\t5675\t3608\t2331\t1083\t214\t60\t17\t9\t1\t0\t0\t0\t->\t11";
     const ROW_2: &str = "07/23/2026\t09:27:40\t56482\t30534\t16819\t9755\t5908\t3747\t2433\t1126\t218\t64\t18\t7\t1\t0\t0\t0\t->\t11";
     const ROW_3: &str = "07/23/2026\t09:28:05\t57775\t31640\t17557\t10196\t6295\t4049\t2680\t1258\t262\t82\t32\t9\t0\t0\t0\t0\t->\t11";
@@ -528,14 +530,14 @@ mod tests {
     fn class_is_an_integer_or_none() {
         assert_eq!(class_value(Some("11")), Some(11));
         assert_eq!(class_value(Some(" 9 ")), Some(9));
-        // ISO 4406 x/y/z не представляется одним целым.
+        // ISO 4406 x/y/z cannot be represented by a single integer.
         assert_eq!(class_value(Some("18/16/13")), None);
         assert_eq!(class_value(None), None);
     }
 
-    /// Пары «16 каналов → класс (GOST 17216)» из реальной выгрузки прибора
-    /// (`Result.txt`): класс проставлен ПО PAMAS S40_Download2. Объём пробы
-    /// 10.0 мл; 18 — это «>17» в выгрузке.
+    /// "16 channels → class (GOST 17216)" pairs from a real device download
+    /// (`Result.txt`): the class was set by the PAMAS S40_Download2 software.
+    /// Sample volume 10.0 ml; 18 means ">17" in the download.
     #[test]
     fn gost_class_matches_the_vendor_software() {
         const CASES: [([u64; CHANNEL_COUNT], i32); 25] = [
@@ -719,12 +721,12 @@ mod tests {
         const COUNTS: [u64; CHANNEL_COUNT] = [
             55427, 29691, 16348, 9390, 5675, 3608, 2331, 1083, 214, 60, 17, 9, 1, 0, 0, 0,
         ];
-        // Меньше объём пробы — выше класс при тех же счётчиках (нормировка
-        // на 100 мл), как в ПО прибора.
+        // A smaller sample volume gives a higher class for the same counts
+        // (normalization to 100 ml), as in the device software.
         assert_eq!(gost17216_class(&COUNTS, 5.0), 12);
         assert_eq!(gost17216_class(&COUNTS, 10.0), 11);
         assert_eq!(gost17216_class(&COUNTS, 100.0), 10);
-        // Без объёма класс не определён.
+        // Without a volume the class is undefined.
         assert_eq!(gost17216_class(&COUNTS, 0.0), -3);
     }
 
@@ -745,14 +747,15 @@ mod tests {
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min": 180}"#), 180);
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min":-30}"#), -30);
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min": +45}"#), 45);
-        // Строковая форма и мусор — 0 (часы прибора как UTC).
+        // String form and garbage — 0 (device clock as UTC).
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min": "180"}"#), 0);
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min":}"#), 0);
-        // Ограничение реальным диапазоном часовых поясов.
+        // Clamp to the real timezone range.
         assert_eq!(parse_tz_offset_min(r#"{"tz_offset_min": 9999}"#), 840);
     }
 
-    /// Опция очистки памяти после выгрузки: включена только при явном `true`.
+    /// Memory clear option after download: enabled only with an explicit
+    /// `true`.
     #[test]
     fn clear_after_download_from_plugin_options() {
         assert!(!parse_clear_after_download("{}"));
@@ -771,7 +774,7 @@ mod tests {
         ));
     }
 
-    /// Заголовок блока: «Block 1 Number of Measurements 3» — число проходов.
+    /// Block header: "Block 1 Number of Measurements 3" — the run count.
     #[test]
     fn block_header_gives_the_run_count() {
         assert_eq!(
@@ -786,8 +789,8 @@ mod tests {
             parse_block_header("Number of Measurements 3\tBlock 1"),
             Some(3)
         );
-        // Разделители и хвостовая сумма не должны скрывать заголовок: на
-        // другом стенде прошивка может прислать табы, `:` или `<dddd>`.
+        // Separators and a trailing checksum must not hide the header: on
+        // another bench the firmware may send tabs, `:` or `<dddd>`.
         assert_eq!(
             parse_block_header("00000100 Block 1\t Number of Measurements 3<0123>"),
             Some(3)
@@ -800,7 +803,7 @@ mod tests {
             parse_block_header("Block 1\u{a0}Number\u{a0}of\u{a0}Measurements 7"),
             Some(7)
         );
-        // Не заголовок: столбцы, сообщения, неполные строки.
+        // Not a header: columns, messages, incomplete lines.
         assert_eq!(parse_block_header("Date\tTime"), None);
         assert_eq!(parse_block_header("Measurement aborted by user!"), None);
         assert_eq!(parse_block_header("Block 1"), None);
@@ -808,7 +811,7 @@ mod tests {
         assert_eq!(parse_block_header(""), None);
     }
 
-    /// Порог очистки памяти по заполнению: только положительное число.
+    /// Memory clear threshold by fill level: a positive number only.
     #[test]
     fn clear_threshold_from_plugin_options() {
         assert_eq!(parse_clear_when_records_above("{}"), None);
@@ -833,8 +836,9 @@ mod tests {
         );
     }
 
-    /// Выгрузка с несколькими блоками: граница последней пробы определяется
-    /// заголовком блока, а не числом 3 (профили дают 1, 2, 5, 7 проходов).
+    /// Download with several blocks: the last sample boundary is determined
+    /// by the block header, not by the number 3 (profiles emit 1, 2, 5, 7
+    /// runs).
     #[test]
     fn download_parser_segments_the_last_block() {
         fn row(n: u32) -> String {
@@ -866,15 +870,16 @@ mod tests {
         assert_eq!(parser.last_block_declared, Some(5));
         assert_eq!(parser.last_block_runs, 5);
 
-        // Один проход в последней пробе — усреднять нечего.
+        // One run in the last sample — nothing to average.
         parser.push_line("00000113 Block 1\t Number of Measurements 1");
         parser.push_line(&row(114));
         assert_eq!(parser.last_block_runs, 1);
         assert_eq!(parser.last_block_declared, Some(1));
     }
 
-    /// Без заголовка блока граница пробы неизвестна: заявленного числа нет,
-    /// фактическое считается от начала выгрузки — драйвер берёт запасное.
+    /// Without a block header the sample boundary is unknown: there is no
+    /// declared count, and the actual count is taken from the download start —
+    /// the driver uses the fallback.
     #[test]
     fn download_parser_without_block_header_reports_no_declared_count() {
         let mut parser = DownloadParser::default();
@@ -886,8 +891,9 @@ mod tests {
         assert_eq!(parser.last_block_declared, None);
     }
 
-    /// Три прохода одного измерения усредняются по каналам; время — окончание
-    /// измерения (последний проход), класс — приборный, если проходы согласны.
+    /// Three runs of one measurement are averaged per channel; the time is the
+    /// measurement end (last run), the class is the device-reported one if the
+    /// runs agree.
     #[test]
     fn measurement_runs_are_averaged() {
         let rows: Vec<_> = [ROW_1, ROW_2, ROW_3]
@@ -904,8 +910,9 @@ mod tests {
         assert_eq!(mean.timestamp_text(), "2026-07-23 09:28:05");
     }
 
-    /// Расхождение приборного класса между проходами — класс пересчитают из
-    /// усреднённых счётчиков и объёма (`None`); один проход — он же результат.
+    /// The device class differs between runs — the class is recomputed from
+    /// the averaged counts and volume (`None`); a single run is the result
+    /// itself.
     #[test]
     fn averaged_class_requires_agreement() {
         let first = parse_measurement(ROW_1).expect("row 1");
@@ -928,8 +935,8 @@ mod tests {
         assert!(average_measurements(&[]).is_none());
     }
 
-    /// Класс усреднённого блока считается по средним счётчикам и объёму
-    /// (три одинаковых прохода 400…250 мкм, проба 10 мл).
+    /// The averaged block class is computed from the mean counts and volume
+    /// (three identical runs of 400…250 µm, sample 10 ml).
     #[test]
     fn averaged_block_class_is_computed_from_the_mean() {
         const MEAN: [u64; CHANNEL_COUNT] = [
@@ -967,14 +974,14 @@ mod tests {
         assert!(parse_measurement("Measurement aborted by user!").is_none());
         assert!(parse_measurement("").is_none());
         assert!(parse_measurement("07/23/2026\t09:27:15").is_none());
-        // Дата без достаточного числа каналов.
+        // Date without enough channels.
         assert!(parse_measurement("07/23/2026\t09:27:15\t1\t2\t3").is_none());
     }
 
     #[test]
     fn full_download_lines_are_filtered() {
-        // Строки заголовка блока и сообщения прибора не должны попадать
-        // в измерения при разборе всей выгрузки.
+        // Block header lines and device messages must not become measurements
+        // when parsing the whole download.
         let lines = [
             "S40 Download24.5.3",
             "S4031_oPnD-23-V004-R022-250807",

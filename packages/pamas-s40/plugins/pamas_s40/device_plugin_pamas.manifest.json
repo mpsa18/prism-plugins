@@ -1,0 +1,11 @@
+{
+  "artifact": {
+    "schema": "prism-plugin-artifact-v1",
+    "name": "device-plugin-pamas",
+    "version": "0.1.0",
+    "abi": "0.1",
+    "sha256": "07f9daa4b7614f5e07d68c0aa070b9da4469503f61efd719c0e9f94ae22509d2",
+    "signer": "f6d44247eb895ae518a247622b085fed2d15c0bb972ccf1085fbd90cd90405fd"
+  },
+  "signature": "d0039a011f2f48b09648a6914b65b5eb3d15463709b88f1bb7069bd5ba2713270914c9485d3caa4d3dbe603ece80e93089fac6177bba022bd63410f8be1de902"
+}

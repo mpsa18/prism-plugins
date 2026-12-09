@@ -7,6 +7,8 @@ This repository currently contains:
 
 - `device-plugin-pamas` — PAMAS S40 particle counter device driver
   (ABI `prism:device@0.1`), open source.
+- `packages/pamas-s40/` — signed, ready-to-install bundle: prebuilt `.wasm`,
+  manifest, sample `config/`, documentation and checksums.
 
 The device ABI and Rust SDK come from
 [`prism-sdk`](https://github.com/mpsa18/prism-sdk); this repository no longer
@@ -14,9 +16,10 @@ vendors copies of them.
 
 ## Artifacts
 
-Open-source plugins are published as source and as a prebuilt `.wasm` attached
-to GitHub Releases. Tagged releases build the workspace and upload every
-`.wasm` with `SHA256SUMS`; building locally is only needed to change a plugin.
+Open-source plugins are published as source, as a prebuilt `.wasm` attached to
+GitHub Releases, and as a ready-to-install package under `packages/`. Tagged
+releases build the workspace and upload every `.wasm` with `SHA256SUMS`;
+building locally is only needed to change a plugin.
 
 Closed, critical plugins (for example `prism-pid`) are distributed as a
 prebuilt `.wasm` only; their source is not public. `prism-pid` is not included
@@ -38,7 +41,8 @@ target/wasm32-wasip2/release/device_plugin_pamas.wasm
 
 ## Install
 
-Copy the artifact and its signed manifest into the Prism instance:
+The ready-to-install package is under `packages/pamas-s40/`: copy its
+`plugins/pamas_s40/` and `config/` trees into the instance. The files are:
 
 ```text
 <instance>/plugins/pamas_s40/device_plugin_pamas.wasm
